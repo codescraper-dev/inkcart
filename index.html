@@ -713,7 +713,7 @@
 
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: "environment" } },
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false
         });
         const video = document.getElementById("video");
@@ -722,7 +722,7 @@
         actionBar.style.display = "none";
         status.textContent = "가이드 박스에 가격표를 맞추세요";
       } catch (err) {
-        alert("카메라 권한이 필요하거나 지원되지 않는 환경입니다.\n직접 입력 버튼을 이용해 주세요.");
+        alert(`카메라를 열 수 없습니다. (${err.name}: ${err.message})\nhttps 주소로 접속했는지, 카메라 권한을 허용했는지 확인해 주세요.`);
       }
     }
 
@@ -737,85 +737,150 @@
       document.getElementById("captureBtn").disabled = false;
     }
 
-    // --- 전자잉크 가격표 특화 OCR (빨간 글씨 살리기 + 회색 배경 분리) ---
+    // --- OCR 엔진: 한 번 만들어서 재사용 ---
+    let ocrWorker = null;
+    let ocrLang = "";
+
+    async function getWorker(lang) {
+      if (ocrWorker && ocrLang === lang) return ocrWorker;
+      if (ocrWorker) { await ocrWorker.terminate(); ocrWorker = null; }
+      const status = document.getElementById("scanStatus");
+      const worker = await Tesseract.createWorker(lang, 1, {
+        logger: m => {
+          const pct = Math.round((m.progress || 0) * 100);
+          status.textContent = m.status === "recognizing text"
+            ? `글자 읽는 중... ${pct}%`
+            : "인식 엔진 준비 중... (처음엔 오래 걸려요)";
+        }
+      });
+      await worker.setParameters({ tessedit_pageseg_mode: "3" }); // 자동 레이아웃 분석
+      ocrWorker = worker;
+      ocrLang = lang;
+      return worker;
+    }
+
+    // 화면의 가이드 박스에 보이는 부분만 정확히 잘라내기 (object-fit: cover 보정)
+    function grabGuideArea(video, canvas) {
+      const vw = video.videoWidth, vh = video.videoHeight;
+      const boxW = video.clientWidth, boxH = video.clientHeight;
+      const scale = Math.max(boxW / vw, boxH / vh);
+      const seenW = boxW / scale, seenH = boxH / scale;
+      const sx = (vw - seenW) / 2 + seenW * 0.09;
+      const sy = (vh - seenH) / 2 + seenH * 0.22;
+      const sw = seenW * 0.82, sh = seenH * 0.56;
+
+      canvas.width = 1600;
+      canvas.height = Math.round(1600 * sh / sw);
+      canvas.getContext("2d").drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    }
+
+    // 흑백 변환: 빨간 글씨는 검게, 밝기 기준값은 사진마다 자동 계산(Otsu)
+    function binarize(canvas) {
+      const ctx = canvas.getContext("2d");
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const d = img.data;
+      const total = d.length / 4;
+      const gray = new Uint8Array(total);
+      const hist = new Array(256).fill(0);
+      let sum = 0;
+
+      for (let p = 0; p < total; p++) {
+        const g = d[p * 4 + 1]; // 초록 채널: 빨간 글씨가 어둡게 나옴
+        gray[p] = g;
+        hist[g]++;
+        sum += g;
+      }
+
+      let wB = 0, sumB = 0, best = 0, threshold = 127;
+      for (let t = 0; t < 256; t++) {
+        wB += hist[t];
+        sumB += t * hist[t];
+        const wF = total - wB;
+        if (!wB || !wF) continue;
+        const diff = sumB / wB - (sum - sumB) / wF;
+        const score = wB * wF * diff * diff;
+        if (score > best) { best = score; threshold = t; }
+      }
+
+      for (let p = 0; p < total; p++) {
+        const bw = gray[p] > threshold ? 255 : 0;
+        d[p * 4] = d[p * 4 + 1] = d[p * 4 + 2] = bw;
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
     async function captureAndOcr() {
       const video = document.getElementById("video");
       const canvas = document.getElementById("ocrCanvas");
       const btn = document.getElementById("captureBtn");
       const status = document.getElementById("scanStatus");
 
-      if (!video.videoWidth) return;
-
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      const cw = Math.floor(vw * 0.82);
-      const ch = Math.floor(vh * 0.56);
-      const sx = Math.floor((vw - cw) / 2);
-      const sy = Math.floor((vh - ch) / 2);
-
-      canvas.width = cw * 2;
-      canvas.height = ch * 2;
-      const ctx = canvas.getContext("2d");
-      ctx.drawImage(video, sx, sy, cw, ch, 0, 0, canvas.width, canvas.height);
-
-      // 전처리: 빨간색 상품명은 진한 검은색으로, 전자잉크 회색 배경은 흰색으로 분리
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const d = imgData.data;
-      for (let i = 0; i < d.length; i += 4) {
-        const r = d[i], g = d[i + 1], b = d[i + 2];
-        const isRed = (r - g > 30) && (r - b > 30);
-        const gray = isRed ? 0 : (0.299 * r + 0.587 * g + 0.114 * b);
-        const bw = gray > 155 ? 255 : 0;
-        d[i] = d[i + 1] = d[i + 2] = bw;
+      if (!video.videoWidth) {
+        status.textContent = "카메라 준비 중이에요. 잠시 후 다시 눌러주세요.";
+        return;
       }
-      ctx.putImageData(imgData, 0, 0);
 
       btn.disabled = true;
       status.textContent = "가격표 글자를 읽는 중...";
+      const stream = mediaStream;
 
       try {
-        const lang = currency === "JPY" ? "jpn+eng" : "kor+eng";
-        const { data: { text } } = await Tesseract.recognize(canvas, lang);
-        const parsed = parsePriceTag(text);
+        grabGuideArea(video, canvas);
+        const worker = await getWorker(currency === "JPY" ? "jpn+eng" : "kor+eng");
+
+        // 1차: 원본 컬러, 가격을 못 찾으면 2차: 흑백 변환
+        let parsed = parsePriceTag((await worker.recognize(canvas)).data.text);
+        if (!parsed.price) {
+          binarize(canvas);
+          parsed = parsePriceTag((await worker.recognize(canvas)).data.text);
+        }
+
+        if (mediaStream !== stream) return; // 인식 중에 카메라를 닫은 경우
+
+        if (!parsed.price) {
+          status.textContent = "가격을 못 찾았어요. 가까이, 밝게 맞춰서 다시 눌러주세요.";
+          btn.disabled = false;
+          return;
+        }
         closeCamera();
-        openAddModal(parsed.name, parsed.price > 0 ? parsed.price : "");
+        openAddModal(parsed.name, parsed.price);
       } catch (err) {
-        status.textContent = "인식에 실패했습니다. 다시 시도해 주세요.";
+        console.error(err);
+        status.textContent = `인식 실패: ${err.message || err}`;
         btn.disabled = false;
       }
     }
 
-    // --- 바코드/단위가격 제외 + 첫 줄 한글 상품명 우선 파싱 ---
+    // --- 바코드/단위가격 제외 + 상품명 파싱 ---
     function parsePriceTag(raw) {
       const lines = raw
         .split(/\n/)
         .map(l => l.trim())
+        // 한글이 "머 핀 믹 스"처럼 벌어져 나오면 붙이기
+        .map(l => /(^|\s)[가-힣]\s[가-힣]\s[가-힣](\s|$)/.test(l) ? l.replace(/([가-힣])\s(?=[가-힣])/g, "$1") : l)
         .filter(l => l.length > 0);
 
-      let bestPrice = 0;
-      let priceIdx = -1;
+      let best = null;
 
       lines.forEach((line, idx) => {
-        if (/당/.test(line)) return;
-
-        const matches = line.match(/\d{1,3}(?:,\d{3})+|\d{3,7}/g) || [];
-        for (const m of matches) {
-          const pureNum = m.replace(/,/g, "");
-          if (pureNum.length >= 8) continue;
-
-          const val = parseInt(pureNum, 10);
-          if (!isNaN(val) && val >= 100 && val > bestPrice) {
-            bestPrice = val;
-            priceIdx = idx;
-          }
+        if (/당|当/.test(line)) return;
+        const text = line.replace(/(\d)\s*[,.]\s*(\d{3})(?!\d)/g, "$1,$2"); // "4, 050" "4.050" 보정
+        for (const m of text.match(/\d+(?:,\d{3})*/g) || []) {
+          const digits = m.replace(/,/g, "");
+          if (digits.length < 3 || digits.length > 7) continue; // 바코드 통째로 제외
+          const val = parseInt(digits, 10);
+          if (val < 100) continue;
+          // 쉼표가 있거나 원/¥ 표시가 붙은 숫자를 우선
+          const rank = (m.includes(",") ? 2 : 0) + (new RegExp(`${m}\\s*(원|円)|[₩¥]\\s*${m}`).test(text) ? 2 : 0);
+          if (!best || rank > best.rank || (rank === best.rank && val > best.val)) best = { val, rank, idx };
         }
       });
 
-      const koreanLine = lines.find((l, idx) => idx !== priceIdx && /[가-힣]/.test(l) && !/당/.test(l));
-      const fallbackLine = lines.find((l, idx) => idx !== priceIdx && l.length >= 2 && !/^[\d,.\s¥₩원엔円%]+$/.test(l));
-      const name = (koreanLine || fallbackLine || "스캔 상품").slice(0, 30);
+      const priceIdx = best ? best.idx : -1;
+      const nameRe = currency === "JPY" ? /[ぁ-んァ-ヶ一-龠]{2,}/ : /[가-힣]{2,}/;
+      const nameLine = lines.find((l, idx) => idx !== priceIdx && nameRe.test(l) && !/당|当/.test(l));
 
-      return { name, price: bestPrice };
+      return { name: (nameLine || "스캔 상품").slice(0, 30), price: best ? best.val : 0 };
     }
 
     // --- 상품 추가 모달 ---
