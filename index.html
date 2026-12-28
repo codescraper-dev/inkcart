@@ -738,8 +738,10 @@
     }
 
     // --- OCR 엔진: 한 번 만들어서 재사용 ---
+    // 한 번의 OCR 결과에 의존하지 않고, 서로 다른 전처리/레이아웃 결과를 합칩니다.
     let ocrWorker = null;
     let ocrLang = "";
+    let ocrBusy = false;
 
     async function getWorker(lang) {
       if (ocrWorker && ocrLang === lang) return ocrWorker;
@@ -749,97 +751,121 @@
         logger: m => {
           const pct = Math.round((m.progress || 0) * 100);
           status.textContent = m.status === "recognizing text"
-            ? `글자 읽는 중... ${pct}%`
+            ? `가격표 분석 중... ${pct}%`
             : "인식 엔진 준비 중... (처음엔 오래 걸려요)";
         }
       });
-      await worker.setParameters({ tessedit_pageseg_mode: "3" }); // 자동 레이아웃 분석
+      // 6: 균일한 블록, 11: 흩어진 텍스트. 가격표는 두 방식 모두 시도합니다.
+      await worker.setParameters({
+        preserve_interword_spaces: "1",
+        user_defined_dpi: "300"
+      });
       ocrWorker = worker;
       ocrLang = lang;
       return worker;
     }
 
-    // 화면의 가이드 박스에 보이는 부분만 정확히 잘라내기 (object-fit: cover 보정)
+    // object-fit: cover로 표시된 가이드 박스와 실제 영상 좌표를 정확히 맞춥니다.
     function grabGuideArea(video, canvas) {
       const vw = video.videoWidth, vh = video.videoHeight;
-      const boxW = video.clientWidth, boxH = video.clientHeight;
+      const boxW = video.clientWidth || 1, boxH = video.clientHeight || 1;
       const scale = Math.max(boxW / vw, boxH / vh);
       const seenW = boxW / scale, seenH = boxH / scale;
       const sx = (vw - seenW) / 2 + seenW * 0.09;
       const sy = (vh - seenH) / 2 + seenH * 0.22;
       const sw = seenW * 0.82, sh = seenH * 0.56;
-
-      canvas.width = 1600;
-      canvas.height = Math.round(1600 * sh / sw);
-      canvas.getContext("2d").drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+      canvas.width = 2200;
+      canvas.height = Math.max(700, Math.round(canvas.width * sh / sw));
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
     }
 
-    // 흑백 변환: 빨간 글씨는 검게, 밝기 기준값은 사진마다 자동 계산(Otsu)
-    function binarize(canvas) {
-      const ctx = canvas.getContext("2d");
-      const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    function cloneCanvas(source) {
+      const c = document.createElement("canvas");
+      c.width = source.width; c.height = source.height;
+      c.getContext("2d").drawImage(source, 0, 0);
+      return c;
+    }
+
+    // 조명/반사/빨간 할인 글씨에 강한 OCR용 전처리 3종.
+    function makeOcrVariants(source) {
+      const base = cloneCanvas(source);
+      const gray = cloneCanvas(source);
+      const gctx = gray.getContext("2d", { willReadFrequently: true });
+      const img = gctx.getImageData(0, 0, gray.width, gray.height);
       const d = img.data;
-      const total = d.length / 4;
-      const gray = new Uint8Array(total);
-      const hist = new Array(256).fill(0);
-      let sum = 0;
-
-      for (let p = 0; p < total; p++) {
-        const g = d[p * 4 + 1]; // 초록 채널: 빨간 글씨가 어둡게 나옴
-        gray[p] = g;
-        hist[g]++;
-        sum += g;
+      const hist = new Uint32Array(256);
+      for (let i = 0; i < d.length; i += 4) {
+        // 빨강 가격표 글씨는 R 채널을 낮춰 보정하고, 전체 명암을 안정화합니다.
+        const v = Math.max(0, Math.min(255, Math.round(0.18 * d[i] + 0.62 * d[i + 1] + 0.20 * d[i + 2])));
+        d[i] = d[i + 1] = d[i + 2] = v; hist[v]++;
       }
-
-      let wB = 0, sumB = 0, best = 0, threshold = 127;
-      for (let t = 0; t < 256; t++) {
-        wB += hist[t];
-        sumB += t * hist[t];
-        const wF = total - wB;
-        if (!wB || !wF) continue;
-        const diff = sumB / wB - (sum - sumB) / wF;
-        const score = wB * wF * diff * diff;
-        if (score > best) { best = score; threshold = t; }
+      // 분위수 기반 자동 대비: 어두운 글씨와 밝은 배경을 넓게 벌립니다.
+      let lo = 0, hi = 255, acc = 0, total = d.length / 4;
+      for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= total * 0.03) { lo = i; break; } }
+      acc = 0;
+      for (let i = 255; i >= 0; i--) { acc += hist[i]; if (acc >= total * 0.03) { hi = i; break; } }
+      const range = Math.max(40, hi - lo);
+      for (let i = 0; i < d.length; i += 4) {
+        const v = Math.max(0, Math.min(255, Math.round((d[i] - lo) * 255 / range)));
+        d[i] = d[i + 1] = d[i + 2] = v;
       }
+      gctx.putImageData(img, 0, 0);
 
-      for (let p = 0; p < total; p++) {
-        const bw = gray[p] > threshold ? 255 : 0;
-        d[p * 4] = d[p * 4 + 1] = d[p * 4 + 2] = bw;
+      const bw = cloneCanvas(gray);
+      const bctx = bw.getContext("2d", { willReadFrequently: true });
+      const bi = bctx.getImageData(0, 0, bw.width, bw.height);
+      const bd = bi.data;
+      // 전역 Otsu 대신 지역 밝기와 섞은 threshold로 그림자에 덜 민감하게 합니다.
+      let mean = 0;
+      for (let i = 0; i < bd.length; i += 4) mean += bd[i];
+      mean /= (bd.length / 4);
+      for (let i = 0; i < bd.length; i += 4) {
+        const v = bd[i];
+        const threshold = mean * 0.86;
+        const out = v > threshold ? 255 : 0;
+        bd[i] = bd[i + 1] = bd[i + 2] = out;
       }
-      ctx.putImageData(img, 0, 0);
+      bctx.putImageData(bi, 0, 0);
+      return [base, gray, bw];
+    }
+
+    async function recognizeVariant(worker, canvas, psm) {
+      await worker.setParameters({ tessedit_pageseg_mode: String(psm) });
+      const result = await worker.recognize(canvas);
+      return result.data.text || "";
     }
 
     async function captureAndOcr() {
       const video = document.getElementById("video");
-      const canvas = document.getElementById("ocrCanvas");
+      const source = document.getElementById("ocrCanvas");
       const btn = document.getElementById("captureBtn");
       const status = document.getElementById("scanStatus");
-
+      if (ocrBusy) return;
       if (!video.videoWidth) {
         status.textContent = "카메라 준비 중이에요. 잠시 후 다시 눌러주세요.";
         return;
       }
 
-      btn.disabled = true;
-      status.textContent = "가격표 글자를 읽는 중...";
+      ocrBusy = true; btn.disabled = true;
+      status.textContent = "가격표 영역을 선명하게 분석하는 중...";
       const stream = mediaStream;
-
       try {
-        grabGuideArea(video, canvas);
+        grabGuideArea(video, source);
         const worker = await getWorker(currency === "JPY" ? "jpn+eng" : "kor+eng");
-
-        // 1차: 원본 컬러, 가격을 못 찾으면 2차: 흑백 변환
-        let parsed = parsePriceTag((await worker.recognize(canvas)).data.text);
-        if (!parsed.price) {
-          binarize(canvas);
-          parsed = parsePriceTag((await worker.recognize(canvas)).data.text);
+        const variants = makeOcrVariants(source);
+        const texts = [];
+        // 원본은 상품명, 대비 보정본은 가격, 흑백본은 흐린 숫자에 유리합니다.
+        for (const variant of variants) {
+          texts.push(await recognizeVariant(worker, variant, 6));
+          texts.push(await recognizeVariant(worker, variant, 11));
         }
-
-        if (mediaStream !== stream) return; // 인식 중에 카메라를 닫은 경우
-
+        if (mediaStream !== stream) return;
+        const parsed = parsePriceTag(texts);
         if (!parsed.price) {
-          status.textContent = "가격을 못 찾았어요. 가까이, 밝게 맞춰서 다시 눌러주세요.";
-          btn.disabled = false;
+          status.textContent = "가격을 못 찾았어요. 가격표를 가이드 안에 크게 맞춰 다시 눌러주세요.";
           return;
         }
         closeCamera();
@@ -847,40 +873,78 @@
       } catch (err) {
         console.error(err);
         status.textContent = `인식 실패: ${err.message || err}`;
-        btn.disabled = false;
+      } finally {
+        ocrBusy = false;
+        if (document.getElementById("scannerBox").classList.contains("open")) btn.disabled = false;
       }
     }
 
-    // --- 바코드/단위가격 제외 + 상품명 파싱 ---
-    function parsePriceTag(raw) {
-      const lines = raw
-        .split(/\n/)
-        .map(l => l.trim())
-        // 한글이 "머 핀 믹 스"처럼 벌어져 나오면 붙이기
-        .map(l => /(^|\s)[가-힣]\s[가-힣]\s[가-힣](\s|$)/.test(l) ? l.replace(/([가-힣])\s(?=[가-힣])/g, "$1") : l)
-        .filter(l => l.length > 0);
+    // OCR 숫자 오인식 보정. 숫자 주변에서만 O/I/S/B를 0/1/5/8로 해석합니다.
+    function normalizeOcrLine(line) {
+      return line
+        .replace(/[₩¥￥원円]/g, " ")
+        .replace(/(?<=\d)[Oo]/g, "0").replace(/[Oo](?=\d)/g, "0")
+        .replace(/(?<=\d)[Il|]/g, "1").replace(/[Il|](?=\d)/g, "1")
+        .replace(/(?<=\d)[Ss]/g, "5").replace(/[Ss](?=\d)/g, "5")
+        .replace(/(?<=\d)[Bb]/g, "8");
+    }
 
-      let best = null;
+    function compactHangul(line) {
+      return line.replace(/([가-힣])\s+(?=[가-힣])/g, "$1").replace(/([ぁ-んァ-ヶ一-龠])\s+(?=[ぁ-んァ-ヶ一-龠])/g, "$1");
+    }
+
+    function parsePriceTag(rawTexts) {
+      const raw = Array.isArray(rawTexts) ? rawTexts.join("\n") : String(rawTexts || "");
+      const lines = raw.split(/\n/).map(x => compactHangul(normalizeOcrLine(x).trim()))
+        .map(x => x.replace(/\s+/g, " ")).filter(x => x.length > 0);
+      const bad = /(바코드|barcode|상품코드|유통기한|중량|용량|단위|당|100g|kg|ml|개입|할인율|discount)/i;
+      const priceCandidates = [];
 
       lines.forEach((line, idx) => {
-        if (/당|当/.test(line)) return;
-        const text = line.replace(/(\d)\s*[,.]\s*(\d{3})(?!\d)/g, "$1,$2"); // "4, 050" "4.050" 보정
-        for (const m of text.match(/\d+(?:,\d{3})*/g) || []) {
-          const digits = m.replace(/,/g, "");
-          if (digits.length < 3 || digits.length > 7) continue; // 바코드 통째로 제외
-          const val = parseInt(digits, 10);
-          if (val < 100) continue;
-          // 쉼표가 있거나 원/¥ 표시가 붙은 숫자를 우선
-          const rank = (m.includes(",") ? 2 : 0) + (new RegExp(`${m}\\s*(원|円)|[₩¥]\\s*${m}`).test(text) ? 2 : 0);
-          if (!best || rank > best.rank || (rank === best.rank && val > best.val)) best = { val, rank, idx };
-        }
+        if (bad.test(line) && !/(원|円|¥|₩)/.test(line)) return;
+        // 4 050 / 4,050 / 4050 / 4.050 모두 후보로 만듭니다.
+        const matches = line.match(/\d[\d\s,\.]{1,10}\d|\d{3,9}/g) || [];
+        matches.forEach(token => {
+          const digits = token.replace(/[^0-9]/g, "");
+          if (digits.length < 3 || digits.length > 7) return;
+          const value = Number(digits);
+          if (!Number.isFinite(value) || value < 100 || value > 9999999) return;
+          const hasCurrency = /(원|円|¥|₩)/.test(line);
+          const hasSeparator = /[,\.\s]/.test(token);
+          const afterPrice = line.slice((line.indexOf(token) + token.length));
+          const isUnit = /(\/|per|당|100g|kg|ml|개)/i.test(afterPrice);
+          let score = 0;
+          if (hasCurrency) score += 12;
+          if (hasSeparator) score += 5;
+          if (/^[^가-힣ぁ-んァ-ヶ一-龠]*\d/.test(line)) score += 2;
+          if (isUnit) score -= 12;
+          if (value >= 500 && value <= 1000000) score += 3;
+          // 같은 가격이 여러 OCR 결과에서 반복되면 강하게 신뢰합니다.
+          priceCandidates.push({ value, score, idx, line });
+        });
       });
 
-      const priceIdx = best ? best.idx : -1;
-      const nameRe = currency === "JPY" ? /[ぁ-んァ-ヶ一-龠]{2,}/ : /[가-힣]{2,}/;
-      const nameLine = lines.find((l, idx) => idx !== priceIdx && nameRe.test(l) && !/당|当/.test(l));
+      const counts = new Map();
+      priceCandidates.forEach(c => counts.set(c.value, (counts.get(c.value) || 0) + 1));
+      priceCandidates.forEach(c => c.score += Math.min(8, (counts.get(c.value) - 1) * 2));
+      priceCandidates.sort((a, b) => b.score - a.score || b.value - a.value);
+      const best = priceCandidates[0];
 
-      return { name: (nameLine || "스캔 상품").slice(0, 30), price: best ? best.val : 0 };
+      const nameLines = lines.map((line, idx) => {
+        const clean = line.replace(/\d[\d\s,\.]{1,10}\d|\d{3,9}/g, " ")
+          .replace(/[₩¥￥원円]/g, " ").replace(/[|~_:=]+/g, " ").replace(/\s+/g, " ").trim();
+        const letters = (clean.match(/[가-힣ぁ-んァ-ヶ一-龠A-Za-z]{2,}/g) || []).join("");
+        let score = letters.length;
+        if (/[가-힣ぁ-んァ-ヶ一-龠]/.test(clean)) score += 8;
+        if (bad.test(clean)) score -= 20;
+        if (best && idx === best.idx) score -= 10;
+        return { clean, score };
+      }).filter(x => x.clean.length >= 2).sort((a, b) => b.score - a.score);
+
+      const name = (nameLines[0]?.clean || "스캔 상품")
+        .replace(/^(정가|판매가|할인가|특가|가격)\s*/i, "")
+        .slice(0, 40) || "스캔 상품";
+      return { name, price: best ? best.value : 0 };
     }
 
     // --- 상품 추가 모달 ---
